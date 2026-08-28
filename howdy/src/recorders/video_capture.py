@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 import os
 import sys
+import threading
 
 from i18n import _
 
@@ -14,6 +15,13 @@ from i18n import _
 # correct settings from the config file.
 #
 # The internal recorder can be accessed with 'video_capture.internal'
+
+
+def _keep_camera_streaming(capture, stop_event):
+	"""Keep a companion camera streaming without decoding its frames."""
+	while not stop_event.is_set():
+		if not capture.grab():
+			break
 
 
 class VideoCapture:
@@ -47,6 +55,12 @@ class VideoCapture:
 		self.fw = None
 		# The frame height
 		self.fh = None
+		# Some combined RGB/IR cameras require the RGB stream to remain active
+		# while the IR stream is in use.
+		self.companion = None
+		self.companion_stop = None
+		self.companion_thread = None
+		self._create_companion_reader()
 		self._create_reader()
 
 		# Request a frame to wake the camera up
@@ -58,8 +72,8 @@ class VideoCapture:
 		"""
 		if self is not None:
 			try:
-				self.internal.release()
-			except AttributeError as err:
+				self.release()
+			except (AttributeError, TypeError):
 				pass
 
 	def release(self):
@@ -67,7 +81,18 @@ class VideoCapture:
 		Release cameras
 		"""
 		if self is not None:
-			self.internal.release()
+			if self.internal is not None:
+				self.internal.release()
+				self.internal = None
+
+			if self.companion_stop is not None:
+				self.companion_stop.set()
+			if self.companion_thread is not None:
+				self.companion_thread.join(timeout=1)
+				self.companion_thread = None
+			if self.companion is not None:
+				self.companion.release()
+				self.companion = None
 
 	def read_frame(self):
 		"""
@@ -114,6 +139,33 @@ class VideoCapture:
 		f = np.clip(frame.astype(np.float32) - black, 0, None)
 		top = max(float(np.percentile(f, 99.5)), 1.0)
 		return np.clip(f * (255.0 / top), 0, 255).astype(np.uint8)
+
+	def _create_companion_reader(self):
+		"""Start an optional companion stream before opening the main camera."""
+		device_path = self.config.get("video", "companion_device_path", fallback="")
+		if not device_path or not os.path.exists(device_path):
+			return
+
+		capture = cv2.VideoCapture(device_path, cv2.CAP_V4L)
+		if not capture.isOpened():
+			capture.release()
+			return
+
+		# grab() starts V4L2 streaming without decoding or retaining an RGB frame.
+		if not capture.grab():
+			capture.release()
+			return
+
+		stop_event = threading.Event()
+		stream_thread = threading.Thread(
+			target=_keep_camera_streaming,
+			args=(capture, stop_event),
+			daemon=True
+		)
+		self.companion = capture
+		self.companion_stop = stop_event
+		self.companion_thread = stream_thread
+		stream_thread.start()
 
 	def _create_reader(self):
 		"""
