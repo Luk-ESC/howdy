@@ -88,7 +88,13 @@ class VideoCapture:
 			if self.companion_stop is not None:
 				self.companion_stop.set()
 			if self.companion_thread is not None:
-				self.companion_thread.join(timeout=1)
+				try:
+					self.companion_thread.join(timeout=1)
+				except RuntimeError:
+					# Python 3.14 raises PythonFinalizationError (a RuntimeError)
+					# when joining a daemon during shutdown. Still release the camera.
+					if not sys.is_finalizing():
+						raise
 				self.companion_thread = None
 			if self.companion is not None:
 				self.companion.release()
